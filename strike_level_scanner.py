@@ -274,10 +274,14 @@ def extract_ohlc(d):
 # ------------------------------------------------------------
 # Moving Average Trend Filter (checked on the underlying stock's
 # own price series - i.e. the future/equity candles, NOT the option)
+# Supports any timeframe: intraday minute candles (e.g. 5 minute) or daily.
 # ------------------------------------------------------------
-def get_historical_daily_candles(instrument_key, token, from_date, to_date):
-    """Returns ascending list of daily candles: [timestamp, open, high, low, close, volume, oi]"""
-    url = f"https://api.upstox.com/v3/historical-candle/{instrument_key}/days/1/{to_date}/{from_date}"
+def get_historical_candles(instrument_key, token, unit, interval, from_date, to_date):
+    """
+    Returns ascending list of candles: [timestamp, open, high, low, close, volume, oi]
+    unit: 'minutes' or 'days'. Covers completed days only (NOT today's live/forming candles).
+    """
+    url = f"https://api.upstox.com/v3/historical-candle/{instrument_key}/{unit}/{interval}/{to_date}/{from_date}"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
         r = requests.get(url, headers=headers, timeout=15)
@@ -291,14 +295,53 @@ def get_historical_daily_candles(instrument_key, token, from_date, to_date):
         return [], str(e)
 
 
-def fetch_historical_closes_batch(symbol_key_map, token, from_date, to_date, max_workers=8):
-    """symbol_key_map: {symbol_name: instrument_key}. Returns {symbol_name: [closes ascending]}, errors list."""
+def get_intraday_candles(instrument_key, token, unit, interval):
+    """Returns ascending list of TODAY's live/forming candles (only meaningful for unit='minutes')."""
+    url = f"https://api.upstox.com/v3/historical-candle/intraday/{instrument_key}/{unit}/{interval}"
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    try:
+        r = requests.get(url, headers=headers, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        if data.get("status") == "success":
+            candles = data.get("data", {}).get("candles", [])
+            return sorted(candles, key=lambda c: c[0]), None
+        return [], f"API status: {data.get('status')}"
+    except Exception as e:
+        return [], str(e)
+
+
+def fetch_historical_series_batch(symbol_key_map, token, unit, interval, from_date, to_date, max_workers=8):
+    """Historical (completed) candles only - safe to cache for the whole trading day."""
     closes_map = {}
     errors = []
 
     def _fetch_one(name, key):
-        candles, err = get_historical_daily_candles(key, token, from_date, to_date)
-        closes = [c[4] for c in candles]  # index 4 = close
+        candles, err = get_historical_candles(key, token, unit, interval, from_date, to_date)
+        closes = [c[4] for c in candles]
+        return name, closes, err
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(_fetch_one, name, key): name for name, key in symbol_key_map.items()}
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                name, closes, err = fut.result()
+                closes_map[name] = closes
+                if err:
+                    errors.append(f"{name}: {err}")
+            except Exception as e:
+                errors.append(str(e))
+    return closes_map, errors
+
+
+def fetch_intraday_series_batch(symbol_key_map, token, unit, interval, max_workers=8):
+    """Today's live/forming candles - must be fetched fresh on every run, never cached."""
+    closes_map = {}
+    errors = []
+
+    def _fetch_one(name, key):
+        candles, err = get_intraday_candles(key, token, unit, interval)
+        closes = [c[4] for c in candles]
         return name, closes, err
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
@@ -378,6 +421,22 @@ enable_ma_filter = st.sidebar.checkbox(
     "Apply MA Crossover Filter", value=True,
     help="Checked on the underlying stock's own price series (not the option)."
 )
+ma_timeframe_label = st.sidebar.selectbox(
+    "MA Timeframe",
+    ["1 Minute", "3 Minute", "5 Minute", "15 Minute", "30 Minute", "1 Day"],
+    index=2,  # default: 5 Minute
+    help="Candle timeframe the Fast/Slow MA and crossover are calculated on."
+)
+TIMEFRAME_MAP = {
+    "1 Minute":  ("minutes", 1),
+    "3 Minute":  ("minutes", 3),
+    "5 Minute":  ("minutes", 5),
+    "15 Minute": ("minutes", 15),
+    "30 Minute": ("minutes", 30),
+    "1 Day":     ("days", 1),
+}
+ma_unit, ma_interval = TIMEFRAME_MAP[ma_timeframe_label]
+
 ma_fast = st.sidebar.number_input("Fast MA Period", min_value=2, max_value=200, value=20, step=1)
 ma_slow = st.sidebar.number_input("Slow MA Period", min_value=3, max_value=300, value=50, step=1)
 ma_type = st.sidebar.radio("MA Type", ["SMA", "EMA"], index=0, horizontal=True)
@@ -393,11 +452,15 @@ ma_mode = st.sidebar.radio(
 )
 ma_lookback = 3
 if ma_mode == "Recent Crossover":
-    ma_lookback = st.sidebar.number_input("Crossover Lookback (days)", min_value=1, max_value=15, value=3, step=1)
+    ma_lookback = st.sidebar.number_input(
+        "Crossover Lookback (candles)", min_value=1, max_value=30, value=3, step=1,
+        help="How many of the most recent candles (on the selected MA Timeframe) to scan for a fresh crossover."
+    )
 
 st.sidebar.caption(
     "CE Data additionally requires the underlying to be Bullish (fast MA above/crossing above slow MA).\n"
-    "PE Data additionally requires the underlying to be Bearish (fast MA below/crossing below slow MA)."
+    "PE Data additionally requires the underlying to be Bearish (fast MA below/crossing below slow MA).\n"
+    f"Currently checking on the **{ma_timeframe_label}** timeframe."
 )
 
 st.sidebar.markdown("---")
@@ -451,11 +514,11 @@ if run:
         st.error("Could not determine ATM strikes for any stock. Check that the instrument file and futures data are current.")
         st.stop()
 
-    # --- MA Trend Filter data: fetch historical daily closes for each underlying ---
+    # --- MA Trend Filter data: fetch price history for each underlying on the chosen timeframe ---
     ma_signals = {}
     ma_hist_errors = []
     if enable_ma_filter:
-        hist_cache_key = f"hist_closes_{get_today_str()}_{ma_fast}_{ma_slow}"
+        hist_cache_key = f"price_series_{get_today_str()}_{ma_unit}_{ma_interval}"
         if hist_cache_key not in st.session_state:
             st.session_state[hist_cache_key] = {}
         hist_cache = st.session_state[hist_cache_key]
@@ -463,19 +526,40 @@ if run:
         symbols_needed = {name: info["underlying_key"] for name, info in atm_info.items() if name not in hist_cache}
 
         if symbols_needed:
-            lookback_days = max(ma_slow * 3, 150)  # buffer for weekends/holidays
+            if ma_unit == "days":
+                lookback_days = max(ma_slow * 3, 150)
+            else:
+                lookback_days = 10  # enough calendar days back to cover several trading sessions
+
             to_date = (get_ist_now().date() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
             from_date = (get_ist_now().date() - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
-            with st.spinner(f"Step 2/4: Fetching underlying price history for {len(symbols_needed)} stocks (MA filter)..."):
-                fetched_closes, ma_hist_errors = fetch_historical_closes_batch(
-                    symbols_needed, access_token, from_date, to_date
+            with st.spinner(f"Step 2/4: Fetching underlying {ma_timeframe_label} history for {len(symbols_needed)} stocks (MA filter)..."):
+                fetched_closes, hist_errs = fetch_historical_series_batch(
+                    symbols_needed, access_token, ma_unit, ma_interval, from_date, to_date
                 )
                 hist_cache.update(fetched_closes)
+                ma_hist_errors.extend(hist_errs)
+
+        # Today's live/forming candles must always be fetched fresh (never cached) so the
+        # crossover check reflects the current 5-min (or chosen timeframe) bar.
+        intraday_map = {}
+        if ma_unit != "days":
+            all_underlying_keys = {name: info["underlying_key"] for name, info in atm_info.items()}
+            with st.spinner(f"Step 2b/4: Fetching today's live {ma_timeframe_label} candles..."):
+                intraday_map, intra_errs = fetch_intraday_series_batch(
+                    all_underlying_keys, access_token, ma_unit, ma_interval
+                )
+                ma_hist_errors.extend(intra_errs)
 
         for name, info in atm_info.items():
-            past_closes = hist_cache.get(name, [])
-            full_closes = list(past_closes) + [info["underlying_today_close"]]
+            past_closes = list(hist_cache.get(name, []))
+            if ma_unit == "days":
+                # daily timeframe: today's still-forming candle isn't in history yet, append it manually
+                full_closes = past_closes + [info["underlying_today_close"]]
+            else:
+                # intraday timeframe: append today's freshly-fetched candles (incl. the live/forming one)
+                full_closes = past_closes + list(intraday_map.get(name, []))
             sig = compute_ma_signal(full_closes, ma_fast, ma_slow, ma_type, ma_lookback)
             ma_signals[name] = sig
 
